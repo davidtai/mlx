@@ -124,6 +124,19 @@ Buffer MetalAllocator::malloc(size_t size) {
   if (size > vm_page_size) {
     size = vm_page_size * ((size + vm_page_size - 1) / vm_page_size);
   }
+  // With size classes on, round sizes of 1 MB or more up to one of eight
+  // classes per power of two (at most 12.5% padding). Requests of nearly the
+  // same size then share a class and reuse its cached buffers. A size whose
+  // class exceeds the maximum buffer length is not rounded.
+  if (size_classes_.load(std::memory_order_relaxed) &&
+      size >= (size_t(1) << 20)) {
+    size_t p = size_t(1) << (63 - __builtin_clzll(size));
+    size_t step = std::max<size_t>(p / 8, vm_page_size);
+    size_t classed = step * ((size + step - 1) / step);
+    if (classed <= device_->maxBufferLength()) {
+      size = classed;
+    }
+  }
 
   // Try the cache
   std::unique_lock lk(mutex_);
@@ -244,6 +257,9 @@ MetalAllocator& allocator() {
 
 size_t set_cache_limit(size_t limit) {
   return metal::allocator().set_cache_limit(limit);
+}
+bool set_alloc_size_classes(bool on) {
+  return metal::allocator().set_size_classes(on);
 }
 size_t set_memory_limit(size_t limit) {
   return metal::allocator().set_memory_limit(limit);

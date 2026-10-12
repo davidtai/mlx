@@ -84,6 +84,41 @@ class TestMemory(mlx_tests.MLXTestCase):
         with self.assertRaises(ValueError):
             mx.set_wired_limit(max_size + 10)
 
+    @unittest.skipIf(not mx.metal.is_available(), "Metal is not available")
+    def test_alloc_size_classes(self):
+        # A cached buffer serves a request only if it is at most two pages
+        # larger. These two sizes are 128 KB apart, so without size classes
+        # the second allocation misses the cache. With size classes both
+        # round up to the same 9 MB class and the second reuses the first.
+        MB = 1 << 20
+        big, small = 8 * MB + 448 * 1024, 8 * MB + 320 * 1024
+
+        def alloc_and_free(nbytes):
+            a = mx.zeros((nbytes,), dtype=mx.uint8, stream=mx.cpu)
+            mx.eval(a)
+            del a
+            mx.synchronize()
+
+        def cache_after_both():
+            mx.clear_cache()
+            alloc_and_free(big)
+            alloc_and_free(small)
+            return mx.get_cache_memory()
+
+        self.assertFalse(mx.set_alloc_size_classes(False))
+        try:
+            cache = cache_after_both()
+            self.assertGreaterEqual(cache, big + small)
+
+            self.assertFalse(mx.set_alloc_size_classes(True))
+            cache = cache_after_both()
+            self.assertGreaterEqual(cache, 9 * MB)
+            self.assertLess(cache, 10 * MB)
+            self.assertTrue(mx.set_alloc_size_classes(True))
+        finally:
+            mx.set_alloc_size_classes(False)
+            mx.clear_cache()
+
     def test_active_memory_count(self):
         mx.synchronize()
         mx.clear_cache()

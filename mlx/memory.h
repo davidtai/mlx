@@ -90,4 +90,13 @@ MLX_API void clear_cache();
  * */
 MLX_API size_t set_wired_limit(size_t limit);
 
+/* Round each allocation of 1 MB or more up to one of eight size classes per
+ * power of two (at most 12.5% more than requested). Requests of nearly the
+ * same size then reuse the same cached buffers. Off by default. Only the
+ * Metal allocator uses size classes; on other backends this is a no-op.
+ *
+ * Returns the previous setting.
+ * */
+MLX_API bool set_alloc_size_classes(bool on);
+
 } // namespace mlx::core

@@ -209,6 +209,9 @@ size_t set_cache_limit(size_t limit) {
 size_t set_wired_limit(size_t) {
   return 0;
 }
+bool set_alloc_size_classes(bool) {
+  return false;
+}
 void clear_cache() {
   allocator::common_allocator().clear_cache();
 }

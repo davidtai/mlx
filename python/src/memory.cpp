@@ -147,6 +147,30 @@ void init_memory(nb::module_& m) {
         int: The previous wired limit in bytes.
       )pbdoc");
   m.def(
+      "set_alloc_size_classes",
+      &mx::set_alloc_size_classes,
+      "enabled"_a,
+      R"pbdoc(
+      Round large allocations up to a size class.
+
+      While enabled, each allocation of 1 MB or more is rounded up to one of
+      eight size classes per power of two, which adds at most 12.5% to the
+      requested size. Requests of nearly the same size then land in the same
+      class and reuse one cached buffer instead of each allocating a new one.
+      This helps workloads whose temporary buffers vary slightly in size from
+      call to call. It is disabled by default.
+
+      .. note::
+         Only the Metal allocator uses size classes. On other backends this
+         function has no effect and returns ``False``.
+
+      Args:
+        enabled (bool): Whether to use size classes.
+
+      Returns:
+        bool: The previous setting.
+      )pbdoc");
+  m.def(
       "clear_cache",
       &mx::clear_cache,
       R"pbdoc(

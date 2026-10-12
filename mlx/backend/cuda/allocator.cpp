@@ -454,5 +454,8 @@ void clear_cache() {
 size_t set_wired_limit(size_t) {
   return 0;
 }
+bool set_alloc_size_classes(bool) {
+  return false;
+}
 
 } // namespace mlx::core

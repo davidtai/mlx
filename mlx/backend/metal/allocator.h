@@ -2,6 +2,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <map>
 #include <mutex>
 #include <vector>
@@ -40,6 +41,9 @@ class MetalAllocator : public allocator::Allocator {
   size_t set_memory_limit(size_t limit);
   size_t get_memory_limit();
   size_t set_wired_limit(size_t limit);
+  bool set_size_classes(bool on) {
+    return size_classes_.exchange(on);
+  }
   void clear_cache();
 
  private:
@@ -73,6 +77,7 @@ class MetalAllocator : public allocator::Allocator {
   size_t resource_limit_{0};
 
   std::mutex mutex_;
+  std::atomic<bool> size_classes_{false};
 };
 
 MetalAllocator& allocator();

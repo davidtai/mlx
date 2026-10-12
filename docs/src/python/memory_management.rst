@@ -14,4 +14,5 @@ Memory Management
   set_memory_limit
   set_cache_limit
   set_wired_limit
+  set_alloc_size_classes
   clear_cache
