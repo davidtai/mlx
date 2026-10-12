@@ -1020,6 +1020,13 @@ METAL_FUNC void adjust_matrix_offsets(
   y += tid.z * output_stride;
 }
 
+// The number of weight tile buffers of a qmm_t_nax threadgroup: two if two
+// tiles fit in 32 KB of threadgroup memory, else one.
+template <typename T, int BN, int BK_padded>
+inline constexpr int qmm_t_nax_w_tiles() {
+  return 2 * BN * BK_padded * sizeof(T) <= 32768 ? 2 : 1;
+}
+
 template <
     typename T,
     const int group_size,
@@ -1110,17 +1117,25 @@ METAL_FUNC void qmm_t_nax_tgp_impl(
 
   x += tm * K;
 
+  // Weight tile i goes in buffer i % NW. With two buffers, the next tile loads
+  // into one buffer while the MMAs read the other, and each K step needs one
+  // barrier. With one buffer, the load waits for the MMAs at a second barrier.
+  constexpr int NW = qmm_t_nax_w_tiles<T, BN, BK_padded>();
+  constexpr int BUF = BN * BK_padded;
+  threadgroup T* const w_dst = loader_w.dst;
+
   dispatch_bool(!is_unaligned_sm, [&](auto kAlignedM) {
     dispatch_bool(aligned_N || !is_unaligned_bn, [&](auto kAlignedN) {
-      for (int k = 0; k < K; k += BK) {
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if constexpr (kAlignedN.value) {
-          loader_w.load_unsafe();
-        } else {
-          loader_w.load_safe(short2(BK, tgp_bn));
-        }
+      if constexpr (kAlignedN.value) {
+        loader_w.load_unsafe();
+      } else {
+        loader_w.load_safe(short2(BK, tgp_bn));
+      }
+      loader_w.next();
+      threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+      for (int k = 0; k < K; k += BK) {
+        const int buf = (k / BK) % NW;
 
         STEEL_PRAGMA_NO_UNROLL
         for (int kk1 = 0; kk1 < BK; kk1 += SK) {
@@ -1135,7 +1150,8 @@ METAL_FUNC void qmm_t_nax_tgp_impl(
             Atile.load_safe(x + kk1, K, short2(SK, sgp_sm));
           }
 
-          Btile.template load<T, BK_padded, 1>(Ws + tn * BK_padded + kk1);
+          Btile.template load<T, BK_padded, 1>(
+              Ws + buf * BUF + tn * BK_padded + kk1);
 
           tile_matmad_nax(
               Dtile,
@@ -1148,7 +1164,19 @@ METAL_FUNC void qmm_t_nax_tgp_impl(
         }
 
         x += BK;
-        loader_w.next();
+        if (k + BK < K) {
+          if constexpr (NW == 1) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+          }
+          loader_w.dst = w_dst + ((buf + 1) % NW) * BUF;
+          if constexpr (kAlignedN.value) {
+            loader_w.load_unsafe();
+          } else {
+            loader_w.load_safe(short2(BK, tgp_bn));
+          }
+          loader_w.next();
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
       }
 
       // Store results to device memory
@@ -1330,7 +1358,7 @@ template <
 
   constexpr int BK_padded = (BK + 16 / sizeof(T));
 
-  threadgroup T Ws[BN * BK_padded];
+  threadgroup T Ws[qmm_t_nax_w_tiles<T, BN, BK_padded>() * BN * BK_padded];
 
   if (batched) {
     adjust_matrix_offsets<T>(
@@ -1456,7 +1484,7 @@ template <
 
   constexpr int BK_padded = (BK + 16 / sizeof(T));
 
-  threadgroup T Ws[BN * BK_padded];
+  threadgroup T Ws[qmm_t_nax_w_tiles<T, BN, BK_padded>() * BN * BK_padded];
 
   adjust_matrix_offsets<T>(
       x,

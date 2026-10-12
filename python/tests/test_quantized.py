@@ -657,6 +657,34 @@ class TestQuantized(mlx_tests.MLXTestCase):
                 )
                 self.assertLess((y_ref - y).abs().max(), 1e-3)
 
+    def test_qmm_weight_tiles_exact(self):
+        # The NAX qmm_t kernel double-buffers its weight tile when two tiles
+        # fit in 32 KB: float16 (two buffers) and float32 (one buffer). The
+        # inputs are small integers, so the products and sums are exact and
+        # the result must equal the reference bit for bit.
+        B, M, N, K, group_size, bits = 2, 64, 512, 1024, 64, 4
+        k1, k2 = mx.random.split(mx.random.key(0))
+        q = mx.random.randint(0, 16, (B, N, K), key=k1).astype(mx.uint32)
+        shifts = mx.arange(0, 32, 4, dtype=mx.uint32)
+        w_q = mx.sum(q.reshape(B, N, K // 8, 8) << shifts, axis=-1)
+        x = mx.random.randint(-1, 2, (B, M, K), key=k2)
+        w = q.astype(mx.int32) - 8
+        y_ref = mx.matmul(
+            x.astype(mx.float32),
+            w.astype(mx.float32).swapaxes(-1, -2),
+            stream=mx.cpu,
+        )
+        for dtype in [mx.float16, mx.float32]:
+            with self.subTest(dtype=dtype):
+                scales = mx.ones((B, N, K // group_size), dtype=dtype)
+                biases = mx.full((B, N, K // group_size), -8, dtype=dtype)
+                w_hat = mx.dequantize(w_q, scales, biases, group_size, bits)
+                self.assertTrue(mx.array_equal(w_hat, w.astype(dtype)))
+                y = mx.quantized_matmul(
+                    x.astype(dtype), w_q, scales, biases, True, group_size, bits
+                )
+                self.assertTrue(mx.array_equal(y, y_ref.astype(dtype)))
+
     @unittest.skipIf(not mx.metal.is_available(), "requires Metal")
     def test_qmm_splitk_precision(self):
         # Split-K sums the partitions in float32 and rounds the result to the
