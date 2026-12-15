@@ -2,9 +2,20 @@
 
 #pragma once
 
+#include <functional>
+#include <vector>
+
 #include "mlx/api.h"
+#include "mlx/array.h"
+#include "mlx/stream.h"
 
 namespace mlx::core::detail {
+
+void eval_for_capture(
+    std::vector<array> outputs,
+    Stream expected_stream,
+    std::vector<array>& keepalive,
+    const std::function<void()>& on_primitive_begin);
 
 MLX_API std::pair<std::vector<array>, std::vector<array>> vmap_trace(
     const std::function<std::vector<array>(const std::vector<array>&)>& fun,

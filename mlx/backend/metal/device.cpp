@@ -19,6 +19,7 @@
 #include "mlx/backend/metal/device.h"
 #include "mlx/backend/metal/event.h"
 #include "mlx/backend/metal/metal.h"
+#include "mlx/backend/metal/precompiled_graph.h"
 #include "mlx/backend/metal/utils.h"
 #include "mlx/utils.h"
 
@@ -388,6 +389,11 @@ void CommandEncoder::set_buffer(
     const MTL::Buffer* buf,
     int idx,
     int64_t offset /* = 0 */) {
+  if (recorder_) [[unlikely]] {
+    recorder_->mark_unsupported(
+        "[precompile_graph] Raw MTL::Buffer binding (set_buffer) is not "
+        "supported in PrecompiledGraph capture.");
+  }
   // Record as both input and output to ensure synchronization between command
   // buffers
   all_inputs_.insert((void*)buf);
@@ -395,10 +401,11 @@ void CommandEncoder::set_buffer(
   get_command_encoder()->setBuffer(buf, offset, idx);
 }
 
-void CommandEncoder::set_input_array(
+void CommandEncoder::set_input_array_impl(
     const array& a,
     int idx,
-    int64_t offset /* = 0 */) {
+    int64_t offset,
+    bool is_output) {
   if (all_inputs_.insert(a.buffer().ptr()).second) {
     buffer_sizes_ += a.data_size();
   }
@@ -413,7 +420,18 @@ void CommandEncoder::set_input_array(
   needs_barrier_ =
       needs_barrier_ | (prev_outputs_.find(r_buf) != prev_outputs_.end());
   auto a_buf = static_cast<const MTL::Buffer*>(a.buffer().ptr());
-  get_command_encoder()->setBuffer(a_buf, a.offset() + offset, idx);
+  int64_t total_offset = a.offset() + offset;
+  if (recorder_) [[unlikely]] {
+    recorder_->record_array(a, idx, total_offset, is_output);
+  }
+  get_command_encoder()->setBuffer(a_buf, total_offset, idx);
+}
+
+void CommandEncoder::set_input_array(
+    const array& a,
+    int idx,
+    int64_t offset /* = 0 */) {
+  set_input_array_impl(a, idx, offset, /*is_output=*/false);
 }
 
 void CommandEncoder::set_output_array(
@@ -421,11 +439,17 @@ void CommandEncoder::set_output_array(
     int idx,
     int64_t offset /* = 0 */) {
   // Add barriers before adding the output to the output set
-  set_input_array(a, idx, offset);
-  register_output_array(a);
+  set_input_array_impl(a, idx, offset, /*is_output=*/true);
+  register_output_array_impl(a, /*from_set_output=*/true);
 }
 
 void CommandEncoder::register_output_array(const array& a) {
+  register_output_array_impl(a, /*from_set_output=*/false);
+}
+
+void CommandEncoder::register_output_array_impl(
+    const array& a,
+    bool from_set_output) {
   all_outputs_.insert(a.buffer().ptr());
 #ifndef NDEBUG
   if (a.data_shared_ptr()->is_owned()) {
@@ -441,6 +465,29 @@ void CommandEncoder::register_output_array(const array& a) {
     needs_barrier_ =
         needs_barrier_ | (prev_inputs_.find(buf) != prev_inputs_.end());
   }
+  if (!from_set_output && recorder_) [[unlikely]] {
+    recorder_->record_register_output(a);
+  }
+}
+
+void CommandEncoder::record_pipeline_(MTL::ComputePipelineState* kernel) {
+  recorder_->record_pipeline(kernel);
+}
+
+void CommandEncoder::record_bytes_(const void* data, size_t nbytes, int idx) {
+  recorder_->record_bytes(data, nbytes, idx);
+}
+
+void CommandEncoder::record_threadgroup_memory_length_(size_t length, int idx) {
+  recorder_->record_threadgroup_memory_length(length, idx);
+}
+
+void CommandEncoder::record_concurrent_begin_() {
+  recorder_->record_concurrent_begin();
+}
+
+void CommandEncoder::record_concurrent_end_() {
+  recorder_->record_concurrent_end();
 }
 
 void CommandEncoder::add_temporary(array arr) {
@@ -457,6 +504,9 @@ void CommandEncoder::add_temporaries(std::vector<array> arrays) {
 void CommandEncoder::maybeInsertBarrier() {
   if (needs_barrier_) {
     get_command_encoder()->memoryBarrier(MTL::BarrierScopeBuffers);
+    if (recorder_) [[unlikely]] {
+      recorder_->record_barrier(/*is_explicit=*/false);
+    }
     needs_barrier_ = false;
     // Preserve the hash tables' buckets for reuse across barrier epochs.
     prev_inputs_.swap(next_inputs_);
@@ -474,6 +524,9 @@ void CommandEncoder::dispatch_threadgroups(
     MTL::Size group_dims) {
   maybeInsertBarrier();
   buffer_ops_++;
+  if (recorder_) [[unlikely]] {
+    recorder_->record_dispatch(true, grid_dims, group_dims);
+  }
   get_command_encoder()->dispatchThreadgroups(grid_dims, group_dims);
 }
 
@@ -482,14 +535,25 @@ void CommandEncoder::dispatch_threads(
     MTL::Size group_dims) {
   maybeInsertBarrier();
   buffer_ops_++;
+  if (recorder_) [[unlikely]] {
+    recorder_->record_dispatch(false, grid_dims, group_dims);
+  }
   get_command_encoder()->dispatchThreads(grid_dims, group_dims);
 }
 
 void CommandEncoder::barrier() {
   get_command_encoder()->memoryBarrier(MTL::BarrierScopeBuffers);
+  if (recorder_) [[unlikely]] {
+    recorder_->record_barrier(/*is_explicit=*/true);
+  }
 }
 
 void CommandEncoder::end_encoding(bool wait_in_flight) {
+  if (recorder_) [[unlikely]] {
+    recorder_->mark_unsupported(
+        "[precompile_graph] Mid-capture end_encoding is not supported in "
+        "PrecompiledGraph capture.");
+  }
   // Each command encoder has a unique fence. We also store a map of
   // all previous outputs of command encoders to their corresponding fence.
   // - The command encoder records its inputs and outputs.
@@ -579,6 +643,11 @@ void CommandEncoder::end_encoding(bool wait_in_flight) {
 }
 
 void CommandEncoder::signal_event(Event event, uint64_t value) {
+  if (recorder_) [[unlikely]] {
+    recorder_->mark_unsupported(
+        "[precompile_graph] Inter-stream signal_event is not supported in "
+        "PrecompiledGraph capture.");
+  }
   end_encoding();
   // The command buffer does not retain the event, so hold it before encoding.
   auto* mtl_event = event.cast<EventImpl>().mtl_event();
@@ -587,6 +656,11 @@ void CommandEncoder::signal_event(Event event, uint64_t value) {
 }
 
 void CommandEncoder::wait_event(Event event, uint64_t value) {
+  if (recorder_) [[unlikely]] {
+    recorder_->mark_unsupported(
+        "[precompile_graph] Inter-stream wait_event is not supported in "
+        "PrecompiledGraph capture.");
+  }
   end_encoding();
   auto* mtl_event = event.cast<EventImpl>().mtl_event();
   wait_events_.push_back(std::move(event));
@@ -594,6 +668,9 @@ void CommandEncoder::wait_event(Event event, uint64_t value) {
 }
 
 bool CommandEncoder::needs_commit() const {
+  if (suppress_auto_commit_) [[unlikely]] {
+    return false;
+  }
   auto [max_ops, max_mb] = device_.get_default_max_ops_mb_per_buffer();
   max_ops = env::max_ops_per_buffer(max_ops);
   max_mb = env::max_mb_per_buffer(max_mb);
@@ -601,6 +678,11 @@ bool CommandEncoder::needs_commit() const {
 }
 
 void CommandEncoder::commit(std::function<void()> completion) {
+  if (recorder_) [[unlikely]] {
+    recorder_->mark_unsupported(
+        "[precompile_graph] Mid-capture commit is not supported in "
+        "PrecompiledGraph capture.");
+  }
   // Metal locks a command buffer's residency at commit time, so attach any
   // sets created since the last commit first.
   residency_sets_.attach_new_sets(queue_.get(), sets_attached_);

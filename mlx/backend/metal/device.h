@@ -21,6 +21,11 @@ using MTLFCList =
     std::vector<std::tuple<const void*, MTL::DataType, NS::UInteger>>;
 
 class Device;
+class CompiledPlan;
+
+namespace detail {
+class GraphRecorder;
+} // namespace detail
 
 class MLX_API CommandEncoder {
  public:
@@ -33,9 +38,15 @@ class MLX_API CommandEncoder {
   struct ConcurrentContext {
     ConcurrentContext(CommandEncoder& enc) : enc(enc) {
       enc.concurrent_ = true;
+      if (enc.recorder_) [[unlikely]] {
+        enc.record_concurrent_begin_();
+      }
     }
     ~ConcurrentContext() {
       enc.concurrent_ = false;
+      if (enc.recorder_) [[unlikely]] {
+        enc.record_concurrent_end_();
+      }
       enc.prev_outputs_.insert(
           enc.concurrent_outputs_.begin(), enc.concurrent_outputs_.end());
       enc.concurrent_outputs_.clear();
@@ -58,6 +69,9 @@ class MLX_API CommandEncoder {
   void maybeInsertBarrier();
 
   void set_compute_pipeline_state(MTL::ComputePipelineState* kernel) {
+    if (recorder_) [[unlikely]] {
+      record_pipeline_(kernel);
+    }
     get_command_encoder()->setComputePipelineState(kernel);
   }
 
@@ -65,10 +79,10 @@ class MLX_API CommandEncoder {
   void set_vector_bytes(const Vec& vec, size_t nelems, int idx) {
     using T = typename Vec::value_type;
     if (nelems > 0) {
-      get_command_encoder()->setBytes(vec.data(), nelems * sizeof(T), idx);
+      set_bytes_impl(vec.data(), nelems * sizeof(T), idx);
     } else {
       T val{};
-      get_command_encoder()->setBytes(&val, sizeof(T), idx);
+      set_bytes_impl(&val, sizeof(T), idx);
     }
   }
   template <typename Vec, typename = std::enable_if_t<is_vector_v<Vec>>>
@@ -78,15 +92,18 @@ class MLX_API CommandEncoder {
 
   template <typename T>
   void set_bytes(const T* v, int n, int idx) {
-    return get_command_encoder()->setBytes(v, n * sizeof(T), idx);
+    set_bytes_impl(v, static_cast<size_t>(n) * sizeof(T), idx);
   }
 
   template <typename T>
   void set_bytes(const T& v, int idx) {
-    return get_command_encoder()->setBytes(&v, sizeof(T), idx);
+    set_bytes_impl(&v, sizeof(T), idx);
   }
 
   void set_threadgroup_memory_length(size_t length, int idx) {
+    if (recorder_) [[unlikely]] {
+      record_threadgroup_memory_length_(length, idx);
+    }
     get_command_encoder()->setThreadgroupMemoryLength(length, idx);
   }
 
@@ -112,11 +129,36 @@ class MLX_API CommandEncoder {
     return buffer_.get();
   }
 
+  void set_recorder(detail::GraphRecorder* recorder) {
+    recorder_ = recorder;
+  }
+  void set_suppress_auto_commit(bool suppress) {
+    suppress_auto_commit_ = suppress;
+  }
+
  private:
+  friend class CompiledPlan;
+
   MTL::ComputeCommandEncoder* get_command_encoder();
+  void
+  set_input_array_impl(const array& a, int idx, int64_t offset, bool is_output);
+  void register_output_array_impl(const array& a, bool from_set_output);
+  void set_bytes_impl(const void* data, size_t nbytes, int idx) {
+    if (recorder_) [[unlikely]] {
+      record_bytes_(data, nbytes, idx);
+    }
+    get_command_encoder()->setBytes(data, nbytes, idx);
+  }
+  void record_pipeline_(MTL::ComputePipelineState* kernel);
+  void record_bytes_(const void* data, size_t nbytes, int idx);
+  void record_threadgroup_memory_length_(size_t length, int idx);
+  void record_concurrent_begin_();
+  void record_concurrent_end_();
 
   Device& device_;
   bool exiting_{false};
+  detail::GraphRecorder* recorder_{nullptr};
+  bool suppress_auto_commit_{false};
 
   // Buffer that stores encoded commands.
   NS::SharedPtr<MTL::CommandQueue> queue_;
